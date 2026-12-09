@@ -3,3 +3,6 @@ host/windows/h264/idd-avc.patch -text
 tools/trace-kms.patch -text
 deploy/1080p60/S51usbdisplay text eol=lf
 deploy/1080p60/tspi-video-codec text eol=lf
+deploy/1080p60/S52usbdisplay-watchdog text eol=lf
+deploy/1080p60/tspi-usbdisplay-watchdog text eol=lf
+deploy/1080p60/install-buildroot.sh text eol=lf

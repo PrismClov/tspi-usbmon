@@ -1,0 +1,24 @@
+#!/bin/sh
+PID=/run/tspi-usbdisplay-watchdog.pid
+case "$1" in
+    start)
+        start-stop-daemon --start --quiet --background --make-pidfile \
+            --pidfile "$PID" --exec /usr/bin/tspi-usbdisplay-watchdog
+        ;;
+    stop)
+        start-stop-daemon --stop --quiet --pidfile "$PID"
+        old=$(cat "$PID" 2>/dev/null)
+        i=0
+        while [ -n "$old" ] && kill -0 "$old" 2>/dev/null; do
+            i=$((i + 1))
+            if [ "$i" -ge 8 ]; then
+                kill -9 "$old" 2>/dev/null
+                break
+            fi
+            sleep 1
+        done
+        rm -f "$PID"
+        ;;
+    restart) "$0" stop; "$0" start ;;
+    *) echo "usage: $0 {start|stop|restart}"; exit 1 ;;
+esac
