@@ -39,6 +39,14 @@ adb reboot
 
 安装程序把已有文件（含 `/etc/tspi-usbmon.conf`）备份到它打印的 `/root/tspi-usbmon-backup.*` 目录。如果镜像带有 `/usr/bin/usbdevice` 热插拔脚本，安装程序会为它加上副屏接管判断，保留原有逻辑。重启后等 USB 副屏重新出现，运行 `adb shell tspi-video-codec status`，默认产品名含 `_Hevc20_`。可用 `adb shell tspi-video-codec h264` 切到 H.264，或用 `adb shell tspi-video-codec h265 20` 恢复 H.265 QP20。切换时 USB 会短暂重连。
 
+### 四叶草开机动画（Buildroot）
+
+四片叶子依次展开，横屏 2160×1080、30 fps，片长 3 秒。泰山派实机重启时，90 帧全部上屏，从开始解码到最后一帧显示共 3.024 秒，随后切回 H.265 副屏。板端沿用副屏的 MPP 硬解、RGA 旋转和 DRM 翻页路径。[预览动画](assets/boot-clover.webp) · [下载完整 MP4](assets/boot-clover.mp4?raw=1)
+
+从源码安装时，在已配置 RK3566 交叉工具链及 MPP、RGA 头文件和库的环境执行 `make WITH_MPP=1 WITH_RGA=1 boot-player`。将 `build/tspi-boot-player` 安装到板端 `/usr/bin/`，将 `assets/boot-clover.h264` 安装到 `/usr/share/tspi-usbmon/`。将 `deploy/1080p60/` 下的 `S22tspi-boot` 与配套的 `S51usbdisplay` 以 0755 权限安装到 `/etc/init.d/`。替换前可把原启动脚本备份到 `/root/`。Buildroot 会执行 `/etc/init.d/S??*`，备份脚本也会匹配这个模式。
+
+动画在后台播放一次，末帧保持到副屏服务接管显示。播放帧数和耗时记录在 `/run/tspi-boot-clover/play.log`。在电脑上运行 `python scripts/make-boot-clover.py --preview clover.mp4` 可同时生成板端码流和普通 MP4。[生成动画的源码](scripts/make-boot-clover.py)
+
 ## 特性
 
 * 横放原生 2160×1080，面板实测约 59.416 Hz，支持 H.265、H.264 和 JPEG

@@ -58,6 +58,7 @@ bind_composite() {
     mount -t functionfs udisp $FFS || return 1
     rm -f $READY
     if [ -x $DAEMON ]; then
+        if [ -x /etc/init.d/S22tspi-boot ]; then /etc/init.d/S22tspi-boot stop; fi
         nohup $DAEMON --config $CONF >> /var/log/tspi-usbmon.log 2>&1 </dev/null &
         i=0
         while [ $i -lt 30 ] && [ ! -f $READY ]; do sleep 0.2; i=$((i+1)); done

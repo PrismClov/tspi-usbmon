@@ -22,6 +22,14 @@ fi
 files='usr/bin/tspi-usbmon usr/bin/tspi-video-codec usr/bin/tspi-usbdisplay-watchdog
 etc/init.d/S51usbdisplay etc/init.d/S52usbdisplay-watchdog etc/tspi-usbmon.conf
 usr/share/tspi-usbmon/splash.jpg'
+clip=usr/share/tspi-usbmon/boot-clover.h264
+boot=etc/init.d/S22tspi-boot
+player=usr/bin/tspi-boot-player
+if [ -f "rootfs/$clip" ] || [ -f "rootfs/$boot" ] || [ -f "rootfs/$player" ]; then
+    [ -f "rootfs/$clip" ] && [ -x "rootfs/$boot" ] && [ -x "rootfs/$player" ] ||
+        { echo "Incomplete boot animation package" >&2; exit 1; }
+    files="$files $clip $boot $player"
+fi
 helper=usr/bin/usbdevice
 guard='[ -f /tmp/tspi-usbdisplay-managed ] && exit 0'
 if [ -f "/$helper" ] && ! grep -Fqx "$guard" "/$helper"; then

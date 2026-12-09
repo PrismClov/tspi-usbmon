@@ -36,9 +36,15 @@ BIN := build/tspi-usbmon
 
 PURE_SRCS := src/geom.c src/proto.c src/hid.c src/cfg.c src/log.c
 
-.PHONY: all clean test stubs-check install uninstall
+.PHONY: all clean test stubs-check install uninstall boot-player
 
 all: $(BIN)
+
+# Optional early-boot player for the RK3566 MPP/RGA build.
+boot-player: build/tspi-boot-player
+
+build/tspi-boot-player: tools/tspi-boot-player.c build/video.o build/display.o build/geom.o build/cfg.o build/proto.o build/log.o
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 $(BIN): $(OBJS)
 	@mkdir -p $(dir $@)

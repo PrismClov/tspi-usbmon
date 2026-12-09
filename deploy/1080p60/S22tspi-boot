@@ -1,0 +1,33 @@
+#!/bin/sh
+# Play once per Buildroot boot. S51 signals the player before acquiring DRM.
+state=/run/tspi-boot-clover
+clip=/usr/share/tspi-usbmon/boot-clover.h264
+player=/usr/bin/tspi-boot-player
+
+case "$1" in
+    start)
+        [ -r "$clip" ] && [ -x "$player" ] || exit 0
+        pidof tspi-usbmon >/dev/null && exit 0
+        (umask 077 && mkdir "$state") 2>/dev/null || exit 0
+        (
+            exec 9>"$state/owner.lock"
+            flock -n 9 || exit 0
+            # Panel and codec probing can finish after init has started.
+            for attempt in $(seq 1 30); do
+                [ ! -e "$state/handoff" ] || exit 0
+                if [ -c /dev/mpp_service ] && [ -c /dev/rga ] && [ -c /dev/dri/card0 ] &&
+                    [ "$(cat /sys/class/drm/card0-DSI-1/status 2>/dev/null)" = connected ]; then
+                    exec "$player" "$clip" "$state/handoff"
+                fi
+                sleep 0.1
+            done
+        ) </dev/null >"$state/play.log" 2>&1 &
+        ;;
+    stop)
+        [ -d "$state" ] || exit 0
+        : > "$state/handoff"
+        timeout 2 flock "$state/owner.lock" true || echo "boot animation handoff timed out" >&2
+        ;;
+    *) echo "Usage: $0 {start|stop}" >&2; exit 2 ;;
+esac
+exit 0

@@ -6,3 +6,4 @@ deploy/1080p60/tspi-video-codec text eol=lf
 deploy/1080p60/S52usbdisplay-watchdog text eol=lf
 deploy/1080p60/tspi-usbdisplay-watchdog text eol=lf
 deploy/1080p60/install-buildroot.sh text eol=lf
+deploy/1080p60/S22tspi-boot text eol=lf
