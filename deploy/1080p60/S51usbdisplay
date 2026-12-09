@@ -39,7 +39,14 @@ bind_composite() {
     ln -s $G/functions/ffs.adb    $G/configs/b.1/f2
     echo 0x303a > $G/idVendor
     echo 0x2986 > $G/idProduct
-    echo tspi_R1920x1080_Ejpg7_Fps60_Bl4096 > $G/strings/0x409/product
+    video_interface=$(sed -n 's/^[[:space:]]*interface[[:space:]]*=[[:space:]]*//p' "$CONF" | tail -n 1)
+    case "$video_interface" in
+        *_Hevc[0-9]*) codec_suffix="_Hevc${video_interface#*_Hevc}" ;;
+        *_Avc34*)  codec_suffix=_Avc34 ;;
+        *)         codec_suffix= ;;
+    esac
+    stream_size=$(sed -n 's/^[[:space:]]*stream[[:space:]]*=[[:space:]]*\([0-9][0-9]*x[0-9][0-9]*\)[[:space:]]*$/\1/p' "$CONF" | tail -n 1)
+    echo "tspi_R${stream_size:-1920x1080}_Ejpg7_Fps60_Bl4096$codec_suffix" > $G/strings/0x409/product
     echo udisp_adb > $G/configs/b.1/strings/0x409/configuration
 
     mkdir -p $FFS

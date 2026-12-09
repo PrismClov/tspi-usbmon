@@ -39,6 +39,8 @@ struct um_display {
     struct dbuf buf[3];
     int front, render, pending;
     int flip_done;
+    int pending_wire;
+    FILE *trace;
     int use_flip;
     int rga_ready;
     int rga_initialized;
@@ -104,9 +106,9 @@ static void flip_handler(int fd, unsigned seq, unsigned sec, unsigned usec, void
     struct um_display *d = data;
 
     (void)fd;
-    (void)seq;
-    (void)sec;
-    (void)usec;
+    if (d->trace && d->pending_wire >= 0)
+        fprintf(d->trace, "%d,%u,%u,%u,%d\n", d->pending_wire & 1023, seq, sec, usec,
+                (d->pending_wire >> 10) - 1);
     d->flip_done = 1;
 }
 
@@ -412,6 +414,12 @@ uint8_t *um_display_buffer(struct um_display *d, int *pitch)
 int um_display_compose_dma(struct um_display *d, int fd, int stride, int vstride,
                           int format, const struct um_geom *g)
 {
+    return um_display_compose_video(d, fd, stride, vstride, format, g, UM_BT601_FULL);
+}
+
+int um_display_compose_video(struct um_display *d, int fd, int stride, int vstride,
+                            int format, const struct um_geom *g, enum um_yuv_matrix matrix)
+{
 #ifdef UM_USE_RGA
     if (d->rga_ready && fd >= 0 && (format == 0 || format == 2)) {
         struct dbuf *b = &d->buf[d->render];
@@ -425,13 +433,14 @@ int um_display_compose_dma(struct um_display *d, int fd, int stride, int vstride
                      format == 0 ? RK_FORMAT_YCbCr_420_SP : RK_FORMAT_YCbCr_422_SP);
         dest.fd = b->dma_fd;
         dest.mmuFlag = 1;
-        dest.color_space_mode = yuv2rgb_mode1; /* JPEG full-range BT.601 */
+        dest.color_space_mode = matrix == UM_BT601_FULL ? yuv2rgb_mode1 :
+                                matrix == UM_BT709_LIMITED ? yuv2rgb_mode2 : yuv2rgb_mode0;
         rga_set_rect(&dest.rect, g->dx, g->dy, g->dw, g->dh,
                      b->pitch / 4, d->h, RK_FORMAT_BGRA_8888);
         return c_RkRgaBlit(&source, &dest, NULL);
     }
 #else
-    (void)d; (void)fd; (void)stride; (void)vstride; (void)format; (void)g;
+    (void)d; (void)fd; (void)stride; (void)vstride; (void)format; (void)g; (void)matrix;
 #endif
     return -1;
 }
@@ -466,9 +475,14 @@ int um_display_compose(struct um_display *d, const uint8_t *src,
 
 int um_display_flip(struct um_display *d)
 {
-    if (!d) return -1;
-    int target = d->render;
-    if (d->use_flip) {
+    return um_display_flip_tagged(d, -1);
+}
+
+void um_display_set_trace(struct um_display *d, FILE *file) { d->trace = file; }
+
+int um_display_drain(struct um_display *d)
+{
+    if (d->pending >= 0) {
         drmEventContext ev = {
             .version = DRM_EVENT_CONTEXT_VERSION,
             .page_flip_handler = flip_handler,
@@ -477,21 +491,30 @@ int um_display_flip(struct um_display *d)
         /* Three distinct buffers: scanning, pending, and being composed.
          * Decode/compose may overlap the previous vblank, but never overwrite
          * either a scanning or queued framebuffer. */
-        if (d->pending >= 0) {
-            for (int waited = 0; waited < 100 && !d->flip_done; waited += 5) {
-                if (poll(&pfd, 1, 5) > 0)
-                    drmHandleEvent(d->fd, &ev);
-            }
-            if (!d->flip_done) {
-                um_warn("page flip completion timeout; retaining buffer ownership");
-                return -1;
-            }
-            d->front = d->pending;
-            d->pending = -1;
+        for (int waited = 0; waited < 100 && !d->flip_done; waited += 5) {
+            if (poll(&pfd, 1, 5) > 0)
+                drmHandleEvent(d->fd, &ev);
         }
+        if (!d->flip_done) {
+            um_warn("page flip completion timeout; retaining buffer ownership");
+            return -1;
+        }
+        d->front = d->pending;
+        d->pending = -1;
+    }
+    return 0;
+}
+
+int um_display_flip_tagged(struct um_display *d, int wire)
+{
+    if (!d) return -1;
+    int target = d->render;
+    if (d->use_flip) {
+        if (um_display_drain(d) < 0) return -1;
         d->flip_done = 0;
         if (drmModePageFlip(d->fd, d->crtc, d->buf[target].fb,
                             DRM_MODE_PAGE_FLIP_EVENT, d) == 0) {
+            d->pending_wire = wire;
             d->pending = target;
             for (int i = 0; i < 3; i++)
                 if (i != d->front && i != d->pending) { d->render = i; break; }

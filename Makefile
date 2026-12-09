@@ -29,7 +29,7 @@ CFLAGS += -DUM_USE_MPP $(MPP_CFLAGS)
 LDLIBS += -lrockchip_mpp
 endif
 
-SRCS := src/main.c src/gadget.c src/display.c src/jpegdec.c src/render.c src/touch.c \
+SRCS := src/main.c src/gadget.c src/display.c src/jpegdec.c src/video.c src/render.c src/touch.c \
         src/geom.c src/proto.c src/hid.c src/cfg.c src/log.c
 OBJS := $(SRCS:src/%.c=build/%.o)
 BIN := build/tspi-usbmon
@@ -44,7 +44,7 @@ $(BIN): $(OBJS)
 	@mkdir -p $(dir $@)
 	$(CC) $(LDFLAGS) -o $@ $(OBJS) $(LDLIBS)
 
-build/%.o: src/%.c src/usbmon.h src/gadget.h src/display.h src/jpegdec.h src/render.h src/touch.h
+build/%.o: src/%.c src/usbmon.h src/gadget.h src/display.h src/jpegdec.h src/render.h src/touch.h src/video.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 

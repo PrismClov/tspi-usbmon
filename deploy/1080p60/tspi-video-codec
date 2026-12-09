@@ -1,0 +1,53 @@
+#!/bin/sh
+# Select the video format advertised by the Buildroot USB display.
+set -eu
+conf=/etc/tspi-usbmon.conf
+product=/sys/kernel/config/usb_gadget/rockchip/strings/0x409/product
+
+case "${1:-status}" in
+    status)
+        cat "$product"
+        exit 0 ;;
+    h264) [ "$#" -eq 1 ] || exit 2 ;;
+    h265) [ "$#" -le 2 ] || exit 2 ;;
+    *) echo "Usage: $0 [status|h264|h265 [0-51]]" >&2; exit 2 ;;
+esac
+
+exec 8>/run/tspi-video-codec.lock
+flock -x 8
+interface=$(sed -n 's/^[[:space:]]*interface[[:space:]]*=[[:space:]]*//p' "$conf" | tail -n 1)
+qp=$(printf '%s\n' "$interface" | sed -nE 's/.*_(Hevc|Hq)([0-9]+)(_[[:alnum:]]+)*[[:space:]]*$/\2/p')
+qp=${2-${qp:-34}}
+case "$qp" in
+    [0-9]|[1-4][0-9]|5[01]) ;;
+    *) echo "HEVC QP must be an integer from 0 to 51" >&2; exit 2 ;;
+esac
+if [ "$1" = h265 ]; then
+    suffix="Hevc${qp}_Gpu_G600_P1_Sample120_Repeat1"
+    config_suffix=$suffix
+else
+    suffix=Avc34
+    config_suffix=$suffix
+    [ "$qp" = 34 ] || config_suffix="Avc34_Hq$qp"
+fi
+tmp=$(mktemp "$conf.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+cp -p "$conf" "$tmp"
+sed -E "/^[[:space:]]*interface[[:space:]]*=/s/_(Avc34|Hevc[0-9]+)(_[[:alnum:]]+)*[[:space:]]*\$/_$config_suffix/" "$conf" > "$tmp"
+grep -Eq "^[[:space:]]*interface[[:space:]]*=.*_${config_suffix}[[:space:]]*\$" "$tmp" ||
+    { echo "Expected a 1080p video interface in $conf" >&2; exit 1; }
+if ! cmp -s "$conf" "$tmp"; then
+    mv "$tmp" "$conf"
+    sync
+fi
+if grep -q "_$suffix\$" "$product"; then
+    echo "$1 selected"
+    exit 0
+fi
+pid=$(pidof tspi-usbmon || true)
+echo "$1 selected; USB display is reconnecting"
+if [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null; then
+    # The Buildroot watchdog rebinds USB after the endpoint owner exits.
+    sleep 2
+    if [ "$(pidof tspi-usbmon || true)" = "$pid" ]; then kill -KILL "$pid" 2>/dev/null || true; fi
+fi

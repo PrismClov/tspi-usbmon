@@ -14,6 +14,7 @@
 
 #include "display.h"
 #include "gadget.h"
+#include "video.h"
 #include "jpegdec.h"
 #include "render.h"
 #include "touch.h"
@@ -110,6 +111,7 @@ int main(int argc, char **argv)
     struct um_decoder *dec = NULL;
     struct um_decoder *other = NULL;
     struct um_renderer *renderer = NULL;
+    struct um_video *video = NULL;
     struct um_decoder *splash = NULL;
     const char *config_path = "/etc/tspi-usbmon.conf";
     const char *sets[32];
@@ -222,6 +224,22 @@ int main(int argc, char **argv)
         uint64_t frame_jpeg_us = 0;
         uint64_t decode_start = 0, decode_end = 0;
         int received = f != NULL;
+        if (f && um_is_video(f->type)) {
+            if (!video) um_renderer_finish(renderer, NULL);
+            if (um_video_receive(&video, disp, &geom, f, cfg.hevc_buffer_frames) < 0) failed++;
+            um_gadget_release_frame(f);
+            splash_shown = 0;
+            if (video) um_video_report(video);
+            continue;
+        }
+        if (!f && video && um_gadget_enabled()) {
+            um_video_report(video);
+            continue;
+        }
+        if (video && (f || !um_gadget_enabled())) {
+            um_video_close(&video);
+            last_stats = now_ms();
+        }
         if (f) {
             uint64_t t0 = now_us();
             decode_start = t0;
@@ -306,6 +324,7 @@ int main(int argc, char **argv)
     ret = 0;
 
 out_touch:
+    um_video_close(&video);
     um_renderer_free(renderer);
     um_touch_stop();
 out_gadget:

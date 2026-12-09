@@ -98,6 +98,11 @@ int um_config_set(struct um_config *cfg, const char *kv)
         if (v < 1 || v > 120)
             return -1;
         cfg->fps = v;
+    } else if (!strcmp(key, "hevc_buffer_frames")) {
+        char *end;
+        long v = strtol(val, &end, 10);
+        if (end == val || *end || v < 0 || v > UM_HEVC_MAX_RESERVE) return -1;
+        cfg->hevc_buffer_frames = (int)v;
     } else if (!strcmp(key, "jpeg_quality") || !strcmp(key, "jpeg")) {
         int v = atoi(val);
 

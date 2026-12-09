@@ -21,10 +21,25 @@
 /* Protocol constants (must match the host drivers). */
 #define UM_HDR_SIZE 16u
 #define UM_TYPE_JPEG 3u
+#define UM_TYPE_AVC 4u
+#define UM_AVC_ANNEX_B 0xa1u
+#define UM_TYPE_HEVC 5u
+#define UM_HEVC_ANNEX_B 0xa2u
+#define UM_HEVC_TIMED 0xa3u
+#define UM_HEVC_REPEAT 0xa4u
+#define UM_HEVC_TIMED_REPEAT 0xa5u
+#define UM_HOST_STAMPS 6u
+#define UM_TIMING_BYTES (UM_HOST_STAMPS * sizeof(uint64_t))
 #define UM_TYPE_END 0xffu
 #define UM_HID_MAX_CONTACTS 5
 #define UM_HID_REPORT_SIZE 52u
 #define UM_MAX_DIM 8192
+#define UM_HEVC_MAX_RESERVE 8u
+
+static inline bool um_is_video(uint8_t type)
+{
+    return type == UM_TYPE_AVC || type == UM_TYPE_HEVC;
+}
 
 /* ---------------------------------------------------------------- logging */
 
@@ -61,6 +76,7 @@ struct um_config {
     int fps;
     /* JPEG quality advertised to the host, 1..10 */
     int jpeg_quality;
+    int hevc_buffer_frames; /* bounded decoded-frame playout reserve, 0 = immediate */
     /* largest accepted frame payload in bytes */
     uint32_t max_frame;
     /* DRM */
@@ -165,6 +181,7 @@ void um_proto_init(struct um_proto *p, uint32_t limit);
 void um_proto_reset(struct um_proto *p);
 /* Validate the 16 raw header bytes. */
 bool um_hdr_parse(const uint8_t raw[UM_HDR_SIZE], uint32_t limit, struct um_frame_hdr *out);
+bool um_video_starts_at_idr(uint8_t type, const uint8_t *data, size_t size);
 /*
  * Consume bytes until a header is complete. *used receives the number of
  * bytes consumed from data (>= 1). On UM_PROTO_HEADER the caller must then

@@ -45,7 +45,10 @@ struct slot {
     size_t cap;
     size_t len;
     uint16_t w, h, id;
-    unsigned seq;
+    uint8_t type;
+    bool timed, same_image;
+    struct um_video_timing timing;
+    uint64_t seq;
     int ready;
 };
 
@@ -65,7 +68,7 @@ static struct {
     pthread_mutex_t lock;
     pthread_cond_t cond;
     struct slot slots[RX_SLOTS];
-    unsigned seq;
+    uint64_t seq;
     uint32_t limit;
     atomic_ullong rx_bytes;
     atomic_uint rx_headers;
@@ -480,17 +483,22 @@ static void slots_free(void)
     }
 }
 
-static struct slot *slot_alloc(size_t need)
+static struct slot *slot_alloc(size_t need, uint8_t type)
 {
     struct slot *s = NULL;
 
     pthread_mutex_lock(&g.lock);
-    for (int i = 0; i < RX_SLOTS; i++) {
-        if (!g.slots[i].ready && g.slots[i].cap >= need) {
-            s = &g.slots[i];
-            break;
+    do {
+        for (int i = 0; i < RX_SLOTS; i++) {
+            if (!g.slots[i].ready && g.slots[i].cap >= need) {
+                s = &g.slots[i];
+                break;
+            }
         }
-    }
+        if (s || !um_is_video(type) || !atomic_load(&g.running))
+            break;
+        pthread_cond_wait(&g.cond, &g.lock);
+    } while (atomic_load(&g.running));
     pthread_mutex_unlock(&g.lock);
 
     if (s)
@@ -503,7 +511,7 @@ static void slot_push(struct slot *s)
     pthread_mutex_lock(&g.lock);
     s->seq = ++g.seq;
     s->ready = 1;
-    pthread_cond_signal(&g.cond);
+    pthread_cond_broadcast(&g.cond);
     pthread_mutex_unlock(&g.lock);
 }
 
@@ -525,6 +533,13 @@ static void rx_reset(struct rx_state *st)
 }
 
 /* Feed one chunk of the host byte stream into the frame ring. */
+static uint64_t rx_clock_us(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+
 static void rx_feed(struct rx_state *st, const uint8_t *buf, size_t n)
 {
     size_t off = 0;
@@ -547,7 +562,7 @@ static void rx_feed(struct rx_state *st, const uint8_t *buf, size_t n)
             if (hdr.type == UM_TYPE_END)
                 continue;
             st->payload_left = hdr.payload;
-            st->cur = slot_alloc((size_t)hdr.payload);
+            st->cur = slot_alloc((size_t)hdr.payload, hdr.type);
             if (!st->cur) {
                 atomic_fetch_add(&g.rx_drops, 1);
                 st->discard_left = st->payload_left;
@@ -557,6 +572,12 @@ static void rx_feed(struct rx_state *st, const uint8_t *buf, size_t n)
             st->cur->w = hdr.width;
             st->cur->h = hdr.height;
             st->cur->id = hdr.id;
+            st->cur->type = hdr.type;
+            st->cur->timed = hdr.type == UM_TYPE_HEVC &&
+                (hdr.cmd == UM_HEVC_TIMED || hdr.cmd == UM_HEVC_TIMED_REPEAT);
+            st->cur->same_image = hdr.type == UM_TYPE_HEVC &&
+                (hdr.cmd == UM_HEVC_REPEAT || hdr.cmd == UM_HEVC_TIMED_REPEAT);
+            if (st->cur->timed) st->cur->timing.first_read_us = rx_clock_us();
             st->cur->len = 0;
         } else if (st->cur) {
             size_t take = st->payload_left;
@@ -569,6 +590,11 @@ static void rx_feed(struct rx_state *st, const uint8_t *buf, size_t n)
             off += take;
             st->payload_left -= take;
             if (st->payload_left == 0) {
+                if (st->cur->timed) {
+                    st->cur->len -= UM_TIMING_BYTES; /* validated in um_hdr_parse */
+                    memcpy(st->cur->timing.host, st->cur->data + st->cur->len, UM_TIMING_BYTES);
+                    st->cur->timing.complete_us = rx_clock_us();
+                }
                 if (st->cur->len > 0)
                     slot_push(st->cur);
                 st->cur = NULL;
@@ -905,6 +931,9 @@ void um_gadget_stop(void)
     if (!atomic_load(&g.running))
         return;
     atomic_store(&g.running, false);
+    pthread_mutex_lock(&g.lock);
+    pthread_cond_broadcast(&g.cond);
+    pthread_mutex_unlock(&g.lock);
     gadget_unbind();
     if (g.rx_started)
         pthread_join(g.rx_thread, NULL);
@@ -945,6 +974,7 @@ struct um_frame *um_gadget_wait_frame(int timeout_ms)
     if (!atomic_load(&g.running))
         return NULL;
     int best = -1;
+    int ordered = 0;
     struct timespec deadline;
 
     clock_gettime(CLOCK_REALTIME, &deadline);
@@ -958,8 +988,12 @@ struct um_frame *um_gadget_wait_frame(int timeout_ms)
     pthread_mutex_lock(&g.lock);
     for (;;) {
         best = -1;
+        ordered = 0;
+        for (int i = 0; i < RX_SLOTS; i++)
+            if (g.slots[i].ready && um_is_video(g.slots[i].type)) ordered = 1;
         for (int i = 0; i < RX_SLOTS; i++) {
-            if (g.slots[i].ready && (best < 0 || g.slots[i].seq > g.slots[best].seq))
+            if (g.slots[i].ready && (best < 0 || (ordered ?
+                g.slots[i].seq < g.slots[best].seq : g.slots[i].seq > g.slots[best].seq)))
                 best = i;
         }
         if (best >= 0)
@@ -972,7 +1006,7 @@ struct um_frame *um_gadget_wait_frame(int timeout_ms)
 
     if (best >= 0) {
         for (int i = 0; i < RX_SLOTS; i++) {
-            if (i != best && g.slots[i].ready)
+            if (!ordered && i != best && g.slots[i].ready)
                 g.slots[i].ready = 0;
         }
         out = calloc(1, sizeof(*out));
@@ -982,6 +1016,9 @@ struct um_frame *um_gadget_wait_frame(int timeout_ms)
             out->width = g.slots[best].w;
             out->height = g.slots[best].h;
             out->id = g.slots[best].id;
+            out->type = g.slots[best].type;
+            out->same_image = g.slots[best].same_image;
+            if (g.slots[best].timed) out->timing = g.slots[best].timing;
             out->slot = best;
         }
     }
@@ -996,7 +1033,7 @@ void um_gadget_release_frame(struct um_frame *f)
     if (f->slot >= 0 && f->slot < RX_SLOTS) {
         pthread_mutex_lock(&g.lock);
         g.slots[f->slot].ready = 0;
-        pthread_cond_signal(&g.cond);
+        pthread_cond_broadcast(&g.cond);
         pthread_mutex_unlock(&g.lock);
     }
     free(f);

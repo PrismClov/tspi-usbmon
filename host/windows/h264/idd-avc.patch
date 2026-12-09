@@ -1,0 +1,284 @@
+--- a/win10_idd_xfz1986_usb_graphic_driver/idd_xfz1986_usb_graphic/Driver.cpp
++++ b/win10_idd_xfz1986_usb_graphic_driver/idd_xfz1986_usb_graphic/Driver.cpp
+@@ -22,6 +22,7 @@
+ #include "enc_base.h"
+ #include "enc_raw_rgb.h"
+ #include "enc_jpg.h"
++#include "enc_avc.h"
+ #include <stdarg.h>
+ using namespace std;
+ using namespace Microsoft::IndirectDisp;
+@@ -54,6 +55,9 @@
+     { 1280 ,800, 60 },   
+     { 1600 ,1200, 60 }, 
+ 	{ 1920 ,1080, 60 },
++    { 1920 ,1080, 120 },
++    { 2160 ,1080, 60 },
++    { 2160 ,1080, 120 },
+ 
+ };
+ 
+@@ -559,7 +563,32 @@
+ 	int64_t  last_fps_us=0;
+     HRESULT hr = m_Device->Device.As(&DxgiDevice);
+ 	auto* pContext = WdfObjectGet_IndirectDeviceContextWrapper(this->mp_WdfDevice);
+-	long  fps_interval=1000000/pContext->fps -1000;//for skew case
++	const int hevcQP = hevcQuantizerFromProduct(pContext->udisp_dev_info.cstr);
++    const bool hevc = hevcQP >= 0;
++    const bool profile = hevc && strstr(pContext->udisp_dev_info.cstr, "_Time1");
++    const bool longGop = hevc && strstr(pContext->udisp_dev_info.cstr, "_G600");
++    auto ticks = []() -> uint64_t { LARGE_INTEGER n; QueryPerformanceCounter(&n); return n.QuadPart; };
++    bool useVideo = hevc || strstr(pContext->udisp_dev_info.cstr, "_Avc34") != nullptr;
++    const bool gpuRequested = hevc && strstr(pContext->udisp_dev_info.cstr, "_Gpu");
++    const bool fastPreset = hevc && strstr(pContext->udisp_dev_info.cstr, "_P1");
++    DXGI_ADAPTER_DESC1 ad = {};
++    bool sameGpu = gpuRequested && SUCCEEDED(m_Device->Adapter->GetDesc1(&ad)) && ad.VendorId == 0x10de;
++    const bool compare = sameGpu && strstr(pContext->udisp_dev_info.cstr, "_Repeat1");
++    NvVideoEncoder video(hevc, longGop ? 600u : 60u, fastPreset, sameGpu ? m_Device->Device.Get() : nullptr, compare, hevc ? hevcQP : 34);
++    // Windows may sample the indirect target at 120 Hz. Limit a continuously
++    // changing desktop to the advertised USB frame budget, with two frames of
++    // credit for jitter at 60 fps. Static desktops still send their first update.
++    const bool sampleFast = hevc && strstr(pContext->udisp_dev_info.cstr, "_Sample120");
++    // The native clone can produce 40-115 KiB P frames for identical desktop
++    // images. Compare eligible captures before spending a frame credit so the
++    // next changed image can be acquired at the next virtual refresh.
++    const bool compareBeforeEncode = sampleFast && compare && pContext->w == 2160;
++    LARGE_INTEGER qpcHz = {};
++    QueryPerformanceFrequency(&qpcHz);
++    uint64_t budget = 2ull * qpcHz.QuadPart;
++    uint64_t previousSample = ticks();
++    unsigned videoWire = 0;
++    long  fps_interval=1000000/pContext->fps -1000;//for skew case
+     if(FAILED(hr)) {
+         return;
+     }
+@@ -602,9 +631,20 @@
+                 break;
+             }
+         } else if(SUCCEEDED(hr)) {
++            uint64_t stamps[6] = {};
++            if (profile) { stamps[0] = ticks(); stamps[4] = Buffer.MetaData.PresentDisplayQPCTime; stamps[5] = Buffer.MetaData.PresentationFrameNumber; }
+             bool notified=false;
+             HRESULT notifyStatus=S_OK;
+             AcquiredBuffer.Attach(Buffer.MetaData.pSurface);
++
++            if (sampleFast) {
++                const uint64_t now = ticks();
++                const uint64_t interval = (std::min)(now - previousSample, uint64_t(qpcHz.QuadPart));
++                previousSample = now;
++                budget = (std::min)(2ull * qpcHz.QuadPart, budget + 60ull * interval);
++                if (budget < uint64_t(qpcHz.QuadPart)) goto next;
++                if (!compareBeforeEncode) budget -= qpcHz.QuadPart;
++            }
+ 
+             // ==============================
+             // TODO: Process the frame here
+@@ -639,7 +679,23 @@
+ 					if(NULL != purb) 
+ 					{
+ 						a=get_system_us();
+-						if (FAILED(enc_grab_surface(m_Device, AcquiredBuffer, fb_buf, &frameDescriptor, m_hSwapChain, notified, notifyStatus))) {
++						bool capturedOnGpu = false;
++                        if (useVideo && sameGpu) {
++                            ComPtr<ID3D11Texture2D> source;
++                            if (SUCCEEDED(AcquiredBuffer.As(&source))) {
++                                source->GetDesc(&frameDescriptor);
++                                capturedOnGpu = video.copyDesktop(source.Get(), frameDescriptor);
++                            }
++                        }
++                        if (capturedOnGpu) {
++                            notified = true;
++                            notifyStatus = IddCxSwapChainFinishedProcessingFrame(m_hSwapChain);
++                            if (profile) stamps[5] |= UINT64_C(1) << 32;
++                            if (FAILED(notifyStatus)) {
++                                InterlockedPushEntrySList(&urb_list, &purb->node);
++                                goto next;
++                            }
++                        } else if (FAILED(enc_grab_surface(m_Device, AcquiredBuffer, fb_buf, &frameDescriptor, m_hSwapChain, notified, notifyStatus))) {
+                             InterlockedPushEntrySList(&urb_list, &purb->node);
+                             goto next;
+                         }
+@@ -652,11 +708,54 @@
+ #endif	
+ 						b=get_system_us();
+ 						
+-						int total_bytes = encoder->enc(&purb->urb_msg[sizeof(udisp_frame_header_t)],this->fb_buf,0, 0, frameDescriptor.Width-1, frameDescriptor.Height-1, frameDescriptor.Width,pContext->blimit);
++						auto *payload = purb->urb_msg + sizeof(udisp_frame_header_t);
++                        bool isVideo = useVideo && usbVideoSize(frameDescriptor.Width, frameDescriptor.Height);
++                        if (compareBeforeEncode) {
++                            if (isVideo && capturedOnGpu && video.capturedImageUnchanged()) {
++                                InterlockedPushEntrySList(&urb_list, &purb->node);
++                                goto next;
++                            }
++                            budget -= qpcHz.QuadPart;
++                        }
++                        int total_bytes = -1;
++                        if (isVideo) {
++                            if (profile) stamps[1] = ticks();
++                            size_t cap = (std::min)((size_t)pContext->blimit, (size_t)0x3fffff);
++                            if (profile) cap -= sizeof(stamps);
++                            total_bytes = video.encode(capturedOnGpu ? nullptr : fb_buf, frameDescriptor.Width, frameDescriptor.Height, payload, cap);
++                            if (profile) stamps[2] = ticks();
++                            if (total_bytes <= 0) {
++                                LOGE("%s NVENC unavailable, resuming JPEG\n", hevc ? "HEVC" : "AVC");
++                                useVideo = isVideo = false;
++                                if (capturedOnGpu && !video.readPrivateCopy(fb_buf)) {
++                                    InterlockedPushEntrySList(&urb_list, &purb->node);
++                                    goto next;
++                                }
++                            }
++                        }
++                        if (!isVideo && useVideo) video.requestIDR();
++                        if (!isVideo)
++                            total_bytes = encoder->enc(payload, fb_buf, 0, 0, frameDescriptor.Width-1,
++                                frameDescriptor.Height-1, frameDescriptor.Width, pContext->blimit);
+ 						c=get_system_us();		
+ 
+-						encoder->enc_header(purb->urb_msg,0,0, frameDescriptor.Width - 1, frameDescriptor.Height - 1, total_bytes);
+-						total_bytes+=sizeof(udisp_frame_header_t);
++						const bool sameImage = isVideo && capturedOnGpu && !compareBeforeEncode && video.isRepeatCandidate(total_bytes);
++                        if (profile && video.exactCompareAvailable()) stamps[5] |= UINT64_C(1) << 33;
++                        if (profile && sameImage) stamps[5] |= UINT64_C(1) << 34;
++                        if (profile && isVideo) {
++                            stamps[5] |= (UINT64_C(1) << 35) | (uint64_t(video.averageQP() & 63u) << 36);
++                        }
++                        const int payloadBytes = total_bytes;
++                        if (isVideo && profile) total_bytes += sizeof(stamps);
++                        encoder->enc_header(purb->urb_msg,0,0, frameDescriptor.Width - 1, frameDescriptor.Height - 1, total_bytes);
++						if (isVideo) {
++                            auto *header = reinterpret_cast<udisp_frame_header_t *>(purb->urb_msg);
++                            header->type = hevc ? 5 : 4;
++                            header->cmd = hevc ? (profile ? 0xa3 : 0xa2) : 0xa1;
++                            if (sameImage) header->cmd = profile ? 0xa5 : 0xa4;
++                            header->frame_id = videoWire++ & 1023;
++                        }
++                        total_bytes+=sizeof(udisp_frame_header_t);
+ 
+ 						#if 1
+ 						LOGM("FRAME wire=%u windows=%u dirty=%u move=%u bytes=%d\n",
+@@ -664,7 +763,12 @@
+                              Buffer.MetaData.PresentationFrameNumber, Buffer.MetaData.DirtyRectCount,
+                              Buffer.MetaData.MoveRegionCount,total_bytes);
+                         LOGD("issue urb id:%d \n",purb->id);
+-						NTSTATUS ret = usb_send_msg_async(purb, pContext->BulkWritePipe, purb->Request, purb->urb_msg, total_bytes);
++						if (isVideo && profile) {
++                            stamps[3] = ticks();
++                            memcpy(payload + payloadBytes, stamps, sizeof(stamps));
++                        }
++                        NTSTATUS ret = usb_send_msg_async(purb, pContext->BulkWritePipe, purb->Request, purb->urb_msg, total_bytes);
++                        if (isVideo && !NT_SUCCESS(ret)) video.requestIDR();
+ 						if((total_bytes % pContext->max_out_pkg_size) ==0){
+ 							pentry =  InterlockedPopEntrySList(&urb_list);
+ 							purb = (urb_itm_t*)pentry;
+@@ -792,6 +896,23 @@
+ void IndirectDeviceContext::FinishInit()
+ {
+ 	LOG("IndirectDeviceContext::FinishInit\n");
++    auto *context = WdfObjectGet_IndirectDeviceContextWrapper(m_WdfDevice);
++    if (strstr(context->udisp_dev_info.cstr, "_Gpu") && IDD_IS_FUNCTION_AVAILABLE(IddCxAdapterSetRenderAdapter)) {
++        ComPtr<IDXGIFactory1> factory;
++        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
++            for (UINT i = 0; ; ++i) {
++                ComPtr<IDXGIAdapter1> adapter;
++                if (factory->EnumAdapters1(i, &adapter) != S_OK) break;
++                DXGI_ADAPTER_DESC1 desc = {};
++                if (SUCCEEDED(adapter->GetDesc1(&desc)) && desc.VendorId == 0x10de) {
++                    IDARG_IN_ADAPTERSETRENDERADAPTER pref = {};
++                    pref.PreferredRenderAdapter = desc.AdapterLuid;
++                    IddCxAdapterSetRenderAdapter(m_Adapter, &pref);
++                    break;
++                }
++            }
++        }
++    }
+     for(unsigned int i = 0; i < NUM_VIRTUAL_DISPLAYS; i++) {
+         CreateMonitor(i);
+     }
+@@ -1181,30 +1302,20 @@
+ char str[USB_INFO_STR_SIZE];
+ } item_t;
+ 
+-int  split_config_str(char * str, item_t * cfg ,int max){
+-
+-	int cnt=0;
+-	int i=0,j=0;
+-	redo:
+-		for(j=0;str[i]!=0;i++){
+-			if(str[i] !='_' && str[i] !=0){
+-				cfg[cnt].str[j++]=str[i];
+-				LOGD("[%d]%d %c %s\n",cnt,i,str[i],cfg[cnt].str);
+-			}else{
+-				LOGD("[%d]%s\n",cnt,cfg[cnt].str);
+-				cnt++;
+-				if( cnt > max)
+-					break;
+-				i++;//skip 				
+-				goto redo;
+-				}
+-		}
+-		if(j)
+-			cnt++;
+-		return cnt;
+-
+-}
+-
++static int split_config_str(const char *text, item_t *items, int limit)
++{
++    int count = 0;
++    while (*text && count < limit) {
++        size_t length = strcspn(text, "_");
++        if (length && length < sizeof(items[count].str)) {
++            memcpy(items[count].str, text, length);
++            items[count++].str[length] = 0;
++        }
++        text += length;
++        if (*text) ++text;
++    }
++    return count;
++}
+ 
+ #define CFG_MAX 10
+ void parse_usb_dev_info(char * str,int * reg,int * w, int * h, int * enc, int * quality, int * fps, int * blimit){
+@@ -1220,7 +1331,7 @@
+ 	
+ 
+ 	int len=strlen(cfg[0].str);
+-	t=sscanf(&cfg[0].str[len-1],"%d",reg);
++	t = len ? sscanf(&cfg[0].str[len-1], "%d", reg) : 0;
+ 	if(t ==1){
+ 		LOGI("udisp reg idx:%d\n",*reg);
+ 	}else {
+--- a/win10_idd_xfz1986_usb_graphic_driver/idd_xfz1986_usb_graphic/Driver.h
++++ b/win10_idd_xfz1986_usb_graphic_driver/idd_xfz1986_usb_graphic/Driver.h
+@@ -34,7 +34,7 @@
+ }
+ }
+ 
+-#define DISP_MAX_WIDTH  1920
++#define DISP_MAX_WIDTH  2160
+ #define DISP_MAX_HEIGHT 1080
+ 
+ 
+--- a/win10_idd_xfz1986_usb_graphic_driver/idd_xfz1986_usb_graphic/usb_transf.cpp
++++ b/win10_idd_xfz1986_usb_graphic_driver/idd_xfz1986_usb_graphic/usb_transf.cpp
+@@ -422,7 +422,10 @@
+ 	if(w != 0) {
+ 		mode.Width = w;
+ 		mode.Height = h;
+-		mode.VSync = 60;
++        const bool sampleFast = usbVideoSize(w, h) &&
++            hevcQuantizerFromProduct(pDeviceContext->udisp_dev_info.cstr) >= 0 &&
++            strstr(pDeviceContext->udisp_dev_info.cstr, "_Sample120");
++        mode.VSync = sampleFast ? 120 : 60;
+ 		pDeviceContext->pContext->monitor_modes.push_back(mode);
+ 		if(w <= scale_res ) {
+ 			mode.Width = w*2;
+@@ -433,6 +436,8 @@
+ 	} else {
+ 			for (DWORD ModeIndex = 0; ModeIndex < ARRAYSIZE(s_SampleDefaultModes); ModeIndex++)
+ 			{
++            // The faster sampling mode is negotiated only for a sized HEVC target.
++            if (s_SampleDefaultModes[ModeIndex].VSync > 60 || s_SampleDefaultModes[ModeIndex].Width > 1920) continue;
+ 			mode.Width = s_SampleDefaultModes[ModeIndex].Width;
+ 			mode.Height = s_SampleDefaultModes[ModeIndex].Height;
+ 			mode.VSync = s_SampleDefaultModes[ModeIndex].VSync;	

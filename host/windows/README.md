@@ -2,6 +2,7 @@
 
 Windows 使用乐鑫 esp-iot-solution 里的签名版 IDD 驱动，设备和它之间的协议与
 ESP32-P4 官方示例完全一致（VID/PID `303a:2986`、16 字节帧头、JPEG 负载、5 点触摸 HID）。
+泰山派的定制驱动支持 H.264 和 H.265，安装与切换方法见第 8 节。
 
 ## 1. 安装驱动
 
@@ -99,3 +100,76 @@ Windows 10/11 会自动把 HID 数字转换器当作触摸屏。第一次使用�
 `early-notify.patch`（在上游仓库根目录执行 `git apply <补丁路径>`）。
 补丁复用 staging 纹理，在提交 GPU 复制后通知 IddCx，再回读和编码。
 诊断级别 4 的 FRAME 日志关联 Windows 帧号和协议中的 10 位帧号。
+
+## 8. 泰山派的 1080p H.264 和 H.265 模式
+
+在上一节的驱动源码上应用 `h264/idd-avc.patch`，将 `h264/enc_avc.h`、`h264/desktop_compare.h`、`h264/desktop-diff.hlsl` 和
+[NVENC 12.2 的 nvEncodeAPI.h](https://github.com/FFmpeg/nv-codec-headers/blob/n12.2.72.0/include/ffnvcodec/nvEncodeAPI.h)
+放进驱动的 `Driver.cpp` 所在目录。在该目录用 Windows SDK 生成比较着色器头文件，然后按原方式编译和签名。
+
+```powershell
+fxc /O3 /T cs_5_0 /E main /Fh desktop-diff.h /Vn desktopDiffShader desktop-diff.hlsl
+```
+
+驱动使用 NVIDIA NVENC。H.264 High 和 H.265 Main 均采用 8-bit 4:2:0，关闭 B 帧和前瞻。
+视频采集和编码支持 1920×1080 和 2160×1080。天马屏横放时，2160×1080 的码流经 RGA 旋转 90° 后直接对应 1080×2160 个面板像素。
+Windows 复制 2560×1600 主屏并保持比例时，桌面占副屏中间的 1728×1080，左右各留 216 像素。
+H.264 使用固定 QP34。H.265 从 USB 产品名的 `_HevcNN` 字段读取固定 QP，范围为 0 至 51。
+基础配置使用 P4 和 60 帧 GOP。`_Gpu` 请求在同一 NVIDIA 适配器上采集并编码，`_P1` 选择快速预设，
+`_G600` 将固定 IDR 间隔改为 600 个编码帧。`_Sample120` 让 Windows 以 120 Hz 调度虚拟副屏，
+编码发送持续上限为 60 fps。板端 DSI 保持自身的刷新率。`_Repeat1` 启用重复图像标记。
+2160×1080 模式同时启用 `_Gpu`、`_Sample120` 和 `_Repeat1` 时，驱动在编码前逐像素比较 GPU 纹理。
+重复桌面直接跳过，下一次虚拟刷新仍可采集变化的画面。1920×1080 模式在编码后比较不超过 32 KiB 的帧，
+像素完全相同时在码流上标记重复，板端解码后跳过翻页。大帧直接更新参考纹理。
+
+板端构建启用 `WITH_MPP=1` 和 `WITH_RGA=1`，使用 `deploy/1080p60` 的配置。
+配置文件 `/etc/tspi-usbmon.conf` 的 `interface` 中使用 `_Avc34` 或带 QP 数值的 H.265 字段（例如 `_Hevc28`），后者可接上述选项。
+`S51usbdisplay` 把这个后缀同步到 USB 产品名。Windows 驱动按后缀选择编码，
+NVENC 不可用时回退到 JPEG。设备端用 Rockchip MPP 硬解，经 RGA 合成和 DRM 翻页显示。
+`hevc_buffer_frames` 可设 0 至 8。0 开启同步显示。正值启用独立显示线程，
+空闲超过 250 毫秒后的第一帧直接显示，连续画面开始时再积累设定数量的解码帧。
+队列最多保留设定值加两帧，满时丢弃最早的已解码帧。短暂缺帧后收到下一帧就继续显示。
+
+`deploy/1080p60/tspi-video-codec` 安装到这台 Buildroot 板子的 `/usr/bin` 后，可以在
+Windows 上执行下列命令。切换会短暂重新连接副屏和 ADB，重连后生效，重启后保留。
+
+```powershell
+adb shell tspi-video-codec status
+adb shell tspi-video-codec h264
+adb shell tspi-video-codec h265
+adb shell tspi-video-codec h265 28
+adb shell tspi-video-codec h265 34
+```
+
+指定数值会保存新的 H.265 QP。切换回 H.265 时省略数值，会沿用上次设置。
+诊断模式可以在 `profile-usb-video.py` 输出的 `nvenc_frame_avg_qp_histogram` 中核对 NVENC 对各帧实际报告的平均 QP。
+
+每个 USB 帧携带一个 Annex B 访问单元。H.264 使用类型 4、命令 0xa1，
+每个 IDR 都携带 SPS/PPS。H.265 使用类型 5、命令 0xa2，IDR 携带 VPS/SPS/PPS。
+接收端按序解码，帧号断开或编码改变时从带参数集的 IDR 重新开始。
+协商 `_Repeat1` 后，0xa4 表示内容重复的 H.265 访问单元，带诊断时间戳时对应 0xa5。
+
+测量时先在板端创建空文件 `/tmp/tspi-h264-present.csv` 或 `/tmp/tspi-hevc-present.csv`，
+再重新建立编码会话。`tools/windows-avc-probe.py` 的 `--codec avc` 或 `--codec hevc` 选择对应记录。
+`tools/windows-avc-probe.py` 在扩展桌面上绘制固定随机纹理，并给每个源帧加上可从
+解码图像读取的编号。CSV 同时记录 USB 访问单元的到达时间与 DRM 翻页完成时间。
+在已经复制的桌面上使用 `--clone` 会在主屏与副屏同时显示测试纹理，Esc 可提前结束。
+复制测试将 32 位编号放在画面中央。接收器打开诊断记录前，从可选文件 `/tmp/tspi-hevc-marker-roi` 读取三个整数，依次为编号左边缘横坐标、采样行和整段宽度，单位为旋转前的码流像素。
+上述 2560×1600 等比例复制到 2160×1080 的布局对应 `864 540 432`。测完一起移除该文件和诊断记录。
+测完移除该文件并重新建立会话即可停止记录。
+`tools/compare-usb-video.py --output summary.json <各次采集的 JSON 文件>` 汇总每轮中间
+60 秒的 USB 有效载荷、面板不同源帧数、每 5 秒帧率和实测垂直刷新频率。
+
+需要逐段计时，可在 H.265 的接口后缀追加 `_Time1` 并重新连接。驱动用命令 0xa3 携带六个 64 位字段，
+包括采集、纹理处理、编码结束、USB 提交、Windows 目标显示时间和 Windows 帧号及处理标志。
+在板端编译运行 `tools/usb-profile-clock.c`，用 ADB 将它打印的回环端口转发到电脑。
+
+```powershell
+adb forward tcp:47001 tcp:<板端打印的端口>
+python tools/windows-avc-probe.py --serial <设备序列号> --codec hevc --seconds 70 --base 5000 --out run.json --clock-port 47001
+python tools/profile-usb-video.py run.json
+adb forward --remove tcp:47001
+```
+
+程序在测试前后采样时钟偏移，在中间 60 秒按面板时钟计数。统计的终点是 DRM 翻页中断，
+对应新帧开始扫描。QPC 与板端单调时钟之间的估计误差可在报告的 `clock_calibration` 中查看。

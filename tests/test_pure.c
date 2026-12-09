@@ -123,11 +123,52 @@ static void test_proto_invalid(void)
     put_hdr(raw, 9, 1080, 2160, 1, 2000); /* unknown type */
     CHECK(!um_hdr_parse(raw, 4u << 20, &h));
 
+    put_hdr(raw, UM_TYPE_AVC, 1920, 1080, 1023, 67);
+    CHECK(!um_hdr_parse(raw, 4u << 20, &h));
+    raw[3] = UM_AVC_ANNEX_B;
+    CHECK(um_hdr_parse(raw, 4u << 20, &h) && h.payload == 67 && h.id == 1023);
+    raw[4] = 1;
+    CHECK(!um_hdr_parse(raw, 4u << 20, &h));
+
+    put_hdr(raw, UM_TYPE_HEVC, 1920, 1080, 11, 1400);
+    raw[3] = UM_AVC_ANNEX_B;
+    CHECK(!um_hdr_parse(raw, 4u << 20, &h));
+    raw[3] = UM_HEVC_ANNEX_B;
+    CHECK(um_hdr_parse(raw, 4u << 20, &h) && h.type == UM_TYPE_HEVC);
+    raw[2] = UM_TYPE_AVC;
+    CHECK(!um_hdr_parse(raw, 4u << 20, &h));
+
+    put_hdr(raw, UM_TYPE_HEVC, 1920, 1080, 11, UM_TIMING_BYTES + 4u);
+    raw[3] = UM_HEVC_TIMED;
+    CHECK(!um_hdr_parse(raw, 4u << 20, &h));
+    put_hdr(raw, UM_TYPE_HEVC, 1920, 1080, 11, UM_TIMING_BYTES + 5u);
+    raw[3] = UM_HEVC_TIMED;
+    CHECK(um_hdr_parse(raw, 4u << 20, &h));
+    raw[3] = UM_HEVC_TIMED_REPEAT;
+    CHECK(um_hdr_parse(raw, 4u << 20, &h));
+    raw[3] = UM_HEVC_REPEAT;
+    CHECK(um_hdr_parse(raw, 4u << 20, &h));
+    raw[2] = UM_TYPE_AVC;
+    CHECK(!um_hdr_parse(raw, 4u << 20, &h));
+
     put_hdr(raw, UM_TYPE_JPEG, 0, 2160, 1, 2000);
     CHECK(!um_hdr_parse(raw, 4u << 20, &h));
 
     put_hdr(raw, UM_TYPE_END, 0, 0, 0, 0);
     CHECK(um_hdr_parse(raw, 4u << 20, &h) && h.type == UM_TYPE_END);
+}
+
+static void test_video_idr(void)
+{
+    const uint8_t hevc_idr[] = {
+        0,0,0,1,64,1, 0,0,1,66,1, 0,0,1,68,1, 0,0,1,38,1,0x80
+    };
+    const uint8_t avc_idr[] = {0,0,1,0x67, 0,0,1,0x68, 0,0,1,0x65};
+    CHECK(um_video_starts_at_idr(UM_TYPE_HEVC, hevc_idr, sizeof hevc_idr));
+    CHECK(!um_video_starts_at_idr(UM_TYPE_HEVC, hevc_idr + 6, sizeof hevc_idr - 6));
+    CHECK(!um_video_starts_at_idr(UM_TYPE_HEVC, hevc_idr, sizeof hevc_idr - 2));
+    CHECK(um_video_starts_at_idr(UM_TYPE_AVC, avc_idr, sizeof avc_idr));
+    CHECK(!um_video_starts_at_idr(UM_TYPE_AVC, avc_idr + 4, sizeof avc_idr - 4));
 }
 
 static void test_proto_byte_by_byte(void)
@@ -361,6 +402,12 @@ static void test_config(void)
     CHECK(cfg.host_rotate == 0);
     CHECK(um_config_set(&cfg, "rotate=45") != 0);
     CHECK(um_config_set(&cfg, "jpeg_quality=11") != 0);
+    CHECK(!cfg.hevc_buffer_frames);
+    CHECK(um_config_set(&cfg, "hevc_buffer_frames=3") == 0 && cfg.hevc_buffer_frames == 3);
+    CHECK(um_config_set(&cfg, "hevc_buffer_frames=8") == 0 && cfg.hevc_buffer_frames == 8);
+    CHECK(um_config_set(&cfg, "hevc_buffer_frames=9") != 0);
+    CHECK(um_config_set(&cfg, "hevc_buffer_frames=-1") != 0);
+    CHECK(um_config_set(&cfg, "hevc_buffer_frames=1abc") != 0);
     CHECK(um_config_set(&cfg, "max_frame_kb=2048") == 0);
     CHECK(cfg.max_frame == 2048u * 1024u);
     CHECK(um_config_set(&cfg, "nonsense=1") != 0);
@@ -380,6 +427,7 @@ int main(void)
     test_proto_basic();
     test_proto_resync();
     test_proto_invalid();
+    test_video_idr();
     test_proto_byte_by_byte();
     test_hid_descriptor();
     test_hid_report();
